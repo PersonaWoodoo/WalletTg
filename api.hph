@@ -1,0 +1,110 @@
+<?php
+declare(strict_types=1);
+
+/*
+ * Profie Card Mini App API bridge.
+ * Place this file beside index.html on a PHP host with the cURL extension enabled.
+ * It forwards only to the fixed Profie Card API host.
+ */
+
+const UPSTREAM_GRANT = 'https://penis.nothalk.fun/profie-card/v1/grant';
+const UPSTREAM_STATUS = 'https://penis.nothalk.fun/profie-card/v1/status';
+
+function respond(int $status, array $data): never {
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+// Same-origin only. The page and this endpoint should be hosted on the same domain.
+$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+$host = $_SERVER['HTTP_HOST'] ?? '';
+if ($origin !== '') {
+    $originHost = parse_url($origin, PHP_URL_HOST);
+    $requestHost = preg_replace('/:\d+$/', '', $host);
+    if (!$originHost || strcasecmp($originHost, $requestHost) !== 0) {
+        respond(403, ['ok' => false, 'error' => 'origin_not_allowed']);
+    }
+}
+
+$action = $_GET['action'] ?? '';
+
+if ($action === 'grant') {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        header('Allow: POST, OPTIONS');
+        respond(405, ['ok' => false, 'error' => 'method_not_allowed']);
+    }
+
+    $raw = file_get_contents('php://input');
+    if ($raw === false || strlen($raw) > 8192) {
+        respond(400, ['ok' => false, 'error' => 'invalid_request_body']);
+    }
+
+    $payload = json_decode($raw, true);
+    if (!is_array($payload)) {
+        respond(400, ['ok' => false, 'error' => 'invalid_json']);
+    }
+
+    // Match the original plugin payload: {username: "..."} or {id: 123, access_hash?: ...}.
+    $hasUsername = isset($payload['username']) && is_string($payload['username']);
+    $hasId = isset($payload['id']) && is_int($payload['id']) && $payload['id'] > 0;
+    if (!$hasUsername && !$hasId) {
+        respond(400, ['ok' => false, 'error' => 'username_or_numeric_id_required']);
+    }
+
+    $url = UPSTREAM_GRANT;
+    $method = 'POST';
+    $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+} elseif ($action === 'status') {
+    if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+        header('Allow: GET, OPTIONS');
+        respond(405, ['ok' => false, 'error' => 'method_not_allowed']);
+    }
+
+    $key = $_GET['key'] ?? '';
+    if (!is_string($key) || $key === '' || strlen($key) > 128) {
+        respond(400, ['ok' => false, 'error' => 'invalid_status_key']);
+    }
+
+    $url = UPSTREAM_STATUS . '?key=' . rawurlencode($key);
+    $method = 'GET';
+    $body = null;
+} else {
+    respond(404, ['ok' => false, 'error' => 'unknown_action']);
+}
+
+if (!function_exists('curl_init')) {
+    respond(500, ['ok' => false, 'error' => 'php_curl_extension_missing']);
+}
+
+$ch = curl_init($url);
+$options = [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_FOLLOWLOCATION => false,
+    CURLOPT_CONNECTTIMEOUT => 10,
+    CURLOPT_TIMEOUT => ($method === 'POST' ? 20 : 12),
+    CURLOPT_HTTPHEADER => ['Accept: application/json'],
+    CURLOPT_USERAGENT => 'ProfieCard-MiniApp/1.0',
+];
+if ($method === 'POST') {
+    $options[CURLOPT_POST] = true;
+    $options[CURLOPT_POSTFIELDS] = $body;
+    $options[CURLOPT_HTTPHEADER][] = 'Content-Type: application/json';
+}
+curl_setopt_array($ch, $options);
+
+$responseBody = curl_exec($ch);
+$curlError = curl_error($ch);
+$httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+curl_close($ch);
+
+if ($responseBody === false) {
+    respond(502, ['ok' => false, 'error' => 'upstream_connection_failed', 'detail' => $curlError]);
+}
+
+http_response_code($httpCode > 0 ? $httpCode : 502);
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+echo $responseBody;
